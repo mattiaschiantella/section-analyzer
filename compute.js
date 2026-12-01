@@ -1113,15 +1113,15 @@
     return clLeft >= clRight ? -1 : 1;
   }
 
-  /** Index ranges [i0, i1) of contiguous runs (excluded gaps skipped). */
-  function splitAtGaps(s) {
-    if (s.length < 2) return [[0, s.length]];
-    const diffs = [];
-    for (let i = 0; i < s.length - 1; i++) diffs.push(s[i + 1] - s[i]);
-    const pos = diffs.filter((d) => d > 0);
-    const step = pos.length ? median(pos) : 1;
+  /** Index ranges [i0, i1) of the runs of samples to draw as separate
+   *  diagrams: the diagram is broken wherever a shared zone [a, b] lies
+   *  between two consecutive samples. Decided from the geometry, NOT from the
+   *  sample spacing, so even a very narrow junction (a thin web) breaks it. */
+  function splitAtZones(s, zones) {
     const bounds = [0];
-    for (let i = 0; i < diffs.length; i++) if (diffs[i] > 3 * step) bounds.push(i + 1);
+    for (let i = 0; i < s.length - 1; i++) {
+      if (zones.some(([a, b]) => s[i] <= a + 1e-6 && s[i + 1] >= b - 1e-6)) bounds.push(i + 1);
+    }
     bounds.push(s.length);
     const out = [];
     for (let i = 0; i < bounds.length - 1; i++) if (bounds[i + 1] > bounds[i]) out.push([bounds[i], bounds[i + 1]]);
@@ -1322,7 +1322,87 @@
     return total;
   }
 
-  function shearRibbonsForDirection(rects, g, V, direction, bbox, color, lineColor, closed) {
+  /** Cuts a piece's shear diagram where a perpendicular rectangle touches its
+   *  long side (corners and junctions): there the chord would run through
+   *  both rectangles and tau = T S / (I b) is meaningless. Display only: Q is
+   *  still computed with the whole area, corners included. A boundary sample
+   *  is interpolated so that the diagram ends exactly at the shared zone. */
+  function clipSharedZones(s, Q, kappa, rect, rects) {
+    const shared = excludedIntervals(rect, rects);
+    if (!shared.length || !s.length) return { s, Q, kappa };
+    const [x0, y0, b, h] = rect;
+    const [s0, s1] = longAxis(rect) === "x" ? [x0, x0 + b] : [y0, y0 + h];
+    const out = { s: [], Q: [], kappa: [] };
+    const push = (sv, q, k) => { out.s.push(sv); out.Q.push(q); out.kappa.push(k); };
+    for (const [a, bnd] of freeSegments(s0, s1, shared)) {
+      if (bnd - a <= 1e-6) continue;
+      const inside = [];
+      for (let i = 0; i < s.length; i++) if (s[i] >= a - 1e-9 && s[i] <= bnd + 1e-9) inside.push(i);
+      // value at a zone boundary lying between two samples
+      const edge = (e) => {
+        if (inside.some((i) => Math.abs(s[i] - e) < 1e-6)) return;
+        for (let i = 0; i < s.length - 1; i++) {
+          if (s[i] < e && s[i + 1] > e) {
+            const t = (e - s[i]) / (s[i + 1] - s[i]);
+            const near = (e === a) ? i + 1 : i;          // the sample inside the free segment
+            push(e, Q[i] + t * (Q[i + 1] - Q[i]), kappa[near]);
+            return;
+          }
+        }
+      };
+      edge(a);
+      for (const i of inside) push(s[i], Q[i], kappa[i]);
+      edge(bnd);
+    }
+    return out;
+  }
+
+  /** Groups of rectangles connected through a shared edge (a contact in a
+   *  single corner does not connect them). */
+  function connectedParts(rects) {
+    const seen = new Array(rects.length).fill(false);
+    const parts = [];
+    for (let start = 0; start < rects.length; start++) {
+      if (seen[start]) continue;
+      seen[start] = true;
+      const members = [start];
+      for (let k = 0; k < members.length; k++) {
+        for (let j = 0; j < rects.length; j++) {
+          if (!seen[j] && rectsTouch(rects[members[k]], rects[j])) { seen[j] = true; members.push(j); }
+        }
+      }
+      parts.push(members.sort((a, b) => a - b).map((i) => rects[i]));
+    }
+    return parts;
+  }
+
+  /** What each wall needs for the shear analysis.
+   *  Connected section: one part, with the section's own centroid and inertia.
+   *  SEPARATE parts: no shear flows between them in the cross-section (same
+   *  curvature), so each part takes its static moment about ITS OWN centroid
+   *  and all of them share the SUM of the parts' own inertias:
+   *      tau = T S_part / (sum I_part  b)
+   *  i.e. T splits between the parts in proportion to their own inertia.
+   *  Returns { work (walls, closed cells already cut open), info (per wall:
+   *  {rects, g, closed, local}), closed (summary for the caller) }. */
+  function shearModel(rects, g, opts) {
+    const groups = connectedParts(rects);
+    const single = groups.length <= 1;
+    const geoms = single ? [g] : groups.map(computeGeometry);
+    const sumIx = geoms.reduce((t, q) => t + q.Ix, 0), sumIy = geoms.reduce((t, q) => t + q.Iy, 0);
+    const work = [], info = [], cells = [];
+    (single ? [rects] : groups).forEach((group, k) => {
+      const closed = closedSectionAnalysis(group, opts);
+      const walls = closed && closed.supported ? closed.cutRects : group;
+      const gk = single ? g : Object.assign({}, geoms[k], { Ix: sumIx, Iy: sumIy });
+      if (closed) cells.push(closed);
+      walls.forEach((r, local) => { work.push(r); info.push({ rects: walls, g: gk, closed, local }); });
+    });
+    const closed = cells.find((c) => !c.supported) || cells[0] || null;
+    return { work, info, closed, parts: groups.length };
+  }
+
+  function shearRibbonsForDirection(rects, g, V, direction, bbox, color, lineColor, closed, partInfo) {
     const [sxmin, sxmax, symin, symax] = bbox;
     const spanRef = Math.max(sxmax - sxmin, symax - symin, 1);
     const gap = 0.05 * spanRef;
@@ -1334,52 +1414,60 @@
 
     const perPiece = [];
     const allAbs = [];
-    const I = direction === "Vy" ? g.Ix : g.Iy;
+    const inertia = (geo) => (direction === "Vy" ? geo.Ix : geo.Iy);
 
     // pass 1: open-section profiles (on the cut section for a closed cell)
     const prof = [];
-    for (const rect of rects) {
+    rects.forEach((rect, index) => {
+      // the part the wall belongs to (the whole section when it is connected)
+      const part = partInfo ? partInfo[index] : { rects, g, closed, local: index };
       const perpendicular = !isSpineRole(rect, direction);
       let s, Q, thickness, isXSweep, s0Free = null, s1Free = null, kappa;
       if (perpendicular) {
-        const p = perpendicularPieceProfile(rect, rects, g, direction);
+        const p = perpendicularPieceProfile(rect, part.rects, part.g, direction);
         s = p.s; Q = p.Q; thickness = p.thickness; isXSweep = p.isXSweep; s0Free = p.s0Free; s1Free = p.s1Free;
         kappa = s.length
-          ? branchDirection(s[0], s[s.length - 1], sideAttachments(rect, rects).map(([a, bnd]) => [a, bnd]), s0Free, s1Free, s)
+          ? branchDirection(s[0], s[s.length - 1], sideAttachments(rect, part.rects).map(([a, bnd]) => [a, bnd]), s0Free, s1Free, s)
           : [];
       } else {
-        const p = spineProfile(rect, rects, g, direction);
+        const p = spineProfile(rect, part.rects, part.g, direction);
         s = p.s; Q = p.Q; thickness = p.thickness; isXSweep = p.isXSweep;
         kappa = s.map(() => 1);
       }
-      prof.push({ rect, s, Q, thickness, isXSweep, perpendicular, s0Free, s1Free, kappa });
-    }
+      prof.push({ rect, part, s, Q, thickness, isXSweep, perpendicular, s0Free, s1Free, kappa });
+    });
 
     // pass 2: closed cell -> constant flow q0 around the loop (zero twist).
     // Signed flow along +s of a piece: q_s = -kappa * V * Q / I.
     let q0 = 0;
-    if (closed && closed.supported) {
+    for (const cell of new Set(prof.map((p) => p.part.closed))) {
+      if (!cell || !cell.supported) continue;
+      const mine = prof.filter((p) => p.part.closed === cell && cell.loop.get(p.part.local));
       let num = 0, den = 0;
-      prof.forEach((p, i) => {
-        const info = closed.loop.get(i);
-        if (!info) return;
+      for (const p of mine) {
+        const info = cell.loop.get(p.part.local);
         den += (info.R1 - info.R0) / info.b;
-        if (!p.s.length) return;
+        if (!p.s.length) continue;
+        const I = inertia(p.part.g);
         const qLoop = p.Q.map((q, k) => info.sigma * (-p.kappa[k] * V * q / I));
         num += integratePiecewise(p.s, qLoop, info.R0, info.R1) / info.b;
-      });
+      }
       q0 = den > 0 ? -num / den : 0;
-      prof.forEach((p, i) => {
-        const info = closed.loop.get(i);
-        if (!info || !p.s.length) return;
+      for (const p of mine) {
+        const info = cell.loop.get(p.part.local);
+        if (!p.s.length) continue;
+        const I = inertia(p.part.g);
         p.Q = p.Q.map((q, k) => q - info.sigma * q0 * I / (p.kappa[k] * V));
-      });
+      }
     }
 
     for (const p of prof) {
-      const { rect, s, Q, thickness, isXSweep, perpendicular, s0Free, s1Free } = p;
+      const { rect, thickness, isXSweep, perpendicular, s0Free, s1Free } = p;
+      // display only: every computation above used the full profile
+      const { s, Q, kappa } = clipSharedZones(p.s, p.Q, p.kappa, rect, rects);
+      const I = inertia(p.part.g);
       const tau = Q.map((q) => V * q / (I * thickness));
-      perPiece.push({ rect, s, tau, isXSweep, perpendicular, s0Free, s1Free, kappa: p.kappa });
+      perPiece.push({ rect, s, tau, isXSweep, perpendicular, s0Free, s1Free, kappa });
       allAbs.push(tau.length ? absMax(tau) : 0);
     }
 
@@ -1390,7 +1478,7 @@
     const flowAnnotations = [];
 
     for (const piece of perPiece) {
-      const { rect, s, tau, isXSweep, perpendicular, s0Free, s1Free } = piece;
+      const { rect, s, tau, isXSweep, perpendicular, kappa } = piece;
       if (!s.length) continue;
       const [x0, y0, b, h] = rect;
       const tauAbs = tau.map(Math.abs);
@@ -1403,7 +1491,7 @@
       }
 
       let sign, peakX, peakY, hoverX, hoverY, segments, dirSign, flowPoints = [];
-      const gaps = splitAtGaps(s);
+      const gaps = splitAtZones(s, excludedIntervals(rect, rects));   // same zones as torsion
       const nIdx = Array.from(linspace(2, s.length - 3, 4), Math.trunc);
 
       if (isXSweep) {
@@ -1419,12 +1507,10 @@
           s.slice(i0, i1).concat(s.slice(i0, i1).reverse()),
           outerY.slice(i0, i1).concat(new Array(i1 - i0).fill(baseY)),
         ]);
-        dirSign = perpendicular
-          ? branchDirection(s[0], s[s.length - 1], sideAttachments(rect, rects).map(([a, bnd]) => [a, bnd]), s0Free, s1Free, s)
-          : null;
+        dirSign = perpendicular ? kappa : null;
         for (const i of nIdx) {
           if (i < 0 || i >= s.length || Math.abs(tau[i]) < 1e-9) continue;
-          const dx = perpendicular ? dirSign[i] * (tau[i] < 0 ? 1 : -1) : (tau[i] >= 0 ? -1 : 1);
+          const dx =perpendicular ? dirSign[i] * (tau[i] < 0 ? 1 : -1) : (tau[i] >= 0 ? -1 : 1);
           flowPoints.push([s[i], midY, [dx, 0]]);
         }
       } else {
@@ -1440,12 +1526,10 @@
           outerX.slice(i0, i1).concat(new Array(i1 - i0).fill(baseX)),
           s.slice(i0, i1).concat(s.slice(i0, i1).reverse()),
         ]);
-        dirSign = perpendicular
-          ? branchDirection(s[0], s[s.length - 1], sideAttachments(rect, rects).map(([a, bnd]) => [a, bnd]), s0Free, s1Free, s)
-          : null;
+        dirSign = perpendicular ? kappa : null;
         for (const i of nIdx) {
           if (i < 0 || i >= s.length || Math.abs(tau[i]) < 1e-9) continue;
-          const dy = perpendicular ? dirSign[i] * (tau[i] < 0 ? 1 : -1) : (tau[i] >= 0 ? -1 : 1);
+          const dy =perpendicular ? dirSign[i] * (tau[i] < 0 ? 1 : -1) : (tau[i] >= 0 ? -1 : 1);
           flowPoints.push([midX, s[i], [0, dy]]);
         }
       }
@@ -1465,7 +1549,7 @@
         traces.push({
           type: "scatter", x: px, y: py, mode: "lines", fill: "toself",
           line: { color: lineColor, width: 1.5 }, fillcolor: color,
-          hoverinfo: "skip", showlegend: false,
+          hoverinfo: "skip", showlegend: false, meta: { rect, isXSweep },
         });
       }
 
@@ -1512,9 +1596,9 @@
     const bbox = [xmin, xmax, ymin, ymax];
 
     const shapes = rectShapes(rects, "lightgray", 0.5);
-    // closed single-cell section: analyse the loop-opened copy of the section
-    const closed = closedSectionAnalysis(rects, opts);
-    const work = closed && closed.supported ? closed.cutRects : rects;
+    // closed cells are analysed on a loop-opened copy; separate parts one by one
+    const model = shearModel(rects, g, opts);
+    const { work, info, closed } = model;
     let traces = [], annotations = [];
     let tauMaxVy = 0, tauMaxVx = 0;
     let locVy = [g.x_bar, g.y_bar], locVx = [g.x_bar, g.y_bar];
@@ -1527,11 +1611,11 @@
       vymin = Math.min(vymin, r.view[2]); vymax = Math.max(vymax, r.view[3]);
     };
     if (Math.abs(Vy) > 1e-9) {
-      const r = shearRibbonsForDirection(work, g, Vy, "Vy", bbox, "rgba(0,100,0,0.30)", "darkgreen", closed);
+      const r = shearRibbonsForDirection(work, g, Vy, "Vy", bbox, "rgba(0,100,0,0.30)", "darkgreen", closed, info);
       tauMaxVy = r.tauMax; locVy = r.locMax; merge(r);
     }
     if (Math.abs(Vx) > 1e-9) {
-      const r = shearRibbonsForDirection(work, g, Vx, "Vx", bbox, "rgba(255,140,0,0.30)", "darkorange", closed);
+      const r = shearRibbonsForDirection(work, g, Vx, "Vx", bbox, "rgba(255,140,0,0.30)", "darkorange", closed, info);
       tauMaxVx = r.tauMax; locVx = r.locMax; merge(r);
     }
 
@@ -1837,7 +1921,7 @@
     computeStressExtremes, buildGeometryFigure, buildStressFigure,
     buildShearFigure, buildTorsionFigure, computeTorsionConstant,
     niceStep, niceMinorStep,
-    _internal: { torsionModel, shearRibbonsForDirection, spineProfile, perpendicularPieceProfile, excludedIntervals, sideAttachments,
+    _internal: { torsionModel, shearRibbonsForDirection, shearModel, connectedParts, spineProfile, perpendicularPieceProfile, excludedIntervals, sideAttachments,
       endNeighbors, longAxis, isSpineRole, flangeTotalMoment, closedSectionAnalysis, findHoles },
   };
 })(typeof window !== "undefined" ? window : globalThis);
