@@ -344,8 +344,9 @@
       if (i1 - i0 < 2) continue;
       const seg = sigma.slice(i0, i1);
       const mean = sumOf(seg) / seg.length;
-      const color = mean >= 0 ? "rgba(200,30,30,0.28)" : "rgba(30,60,200,0.28)";
-      const lineColor = mean >= 0 ? "rgba(150,20,20,0.8)" : "rgba(20,40,150,0.8)";
+      // same convention as the heat map: positive = blue, negative = red
+      const color = mean >= 0 ? "rgba(30,60,200,0.28)" : "rgba(200,30,30,0.28)";
+      const lineColor = mean >= 0 ? "rgba(20,40,150,0.8)" : "rgba(150,20,20,0.8)";
       const px = outer.slice(i0, i1).map((p) => p[0]).concat(base.slice(i0, i1).map((p) => p[0]).reverse());
       const py = outer.slice(i0, i1).map((p) => p[1]).concat(base.slice(i0, i1).map((p) => p[1]).reverse());
       traces.push({
